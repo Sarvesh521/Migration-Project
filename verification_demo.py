@@ -1,5 +1,6 @@
 import os
 import json
+from pathlib import Path
 
 from datetime import datetime, date
 from decimal import Decimal
@@ -8,6 +9,13 @@ import math
 import pymysql
 
 from etl_generic.bson_reader import read_bson_file, count_bson_file
+from etl_generic.validation_checks import (
+    ValidationError,
+    build_validation_snapshot,
+    check_child_cardinality,
+    check_checksums,
+    check_null_missing,
+)
 
 
 MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
@@ -16,12 +24,14 @@ MYSQL_USER = os.getenv("MYSQL_USER", "admissions")
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "admissions")
 MYSQL_DB = os.getenv("MYSQL_DB", "admissions")
 
+PROJECT_DIR = Path(__file__).resolve().parent
+
 APPROVED_SCHEMA_PATH = os.getenv(
     "APPROVED_SCHEMA_PATH",
-    "output_generic/approved_schema.json"
+    str(PROJECT_DIR / "output_generic" / "approved_schema.json")
 )
 
-BSON_DIR = os.getenv("BSON_DIR", "rasp_db")
+BSON_DIR = os.getenv("BSON_DIR", str(PROJECT_DIR / "rasp_db"))
 
 
 # ============================================================
@@ -42,6 +52,24 @@ def get_connection():
 def load_approved_schema():
     if not os.path.exists(APPROVED_SCHEMA_PATH):
         print(f"[ERROR] Schema file not found: {APPROVED_SCHEMA_PATH}")
+        print(
+            "[HINT] The generic ETL generates approved_schema.json after "
+            "schema approval (or when run with --headless)."
+        )
+        print("[HINT] For a first migration, run from the project directory:")
+        print("  docker compose up -d mysql")
+        print(
+            "  python3 run_generic_etl.py --dump-dir rasp_db "
+            "--db-uri mysql+pymysql://admissions:admissions@127.0.0.1:3307/admissions"
+        )
+        print(
+            "  Open http://localhost:5000, approve the schema, "
+            "and wait for the migration to finish before rerunning this validator."
+        )
+        print(
+            "[HINT] If you already migrated with a custom --schema-output-dir, "
+            "set APPROVED_SCHEMA_PATH to that run's approved_schema.json."
+        )
         return None
 
     with open(APPROVED_SCHEMA_PATH, "r", encoding="utf-8") as f:
@@ -75,6 +103,7 @@ def fetch_mysql_columns(cursor):
             TABLE_NAME,
             COLUMN_NAME,
             DATA_TYPE,
+            COLUMN_TYPE,
             IS_NULLABLE
         FROM information_schema.COLUMNS
         WHERE TABLE_SCHEMA = %s;
@@ -93,6 +122,7 @@ def fetch_mysql_columns(cursor):
 
         db_schema[table][column] = {
             "type": row["DATA_TYPE"].lower(),
+            "column_type": row["COLUMN_TYPE"].lower(),
             "nullable": row["IS_NULLABLE"] == "YES",
         }
 
@@ -247,7 +277,7 @@ def validate_type(val, mysql_type, is_nullable):
 def validate_bson_types(cursor, mysql_meta, approved_schema, sample_limit=500):
 
     print("\n" + "=" * 60)
-    print("CHECK: BSON -> MYSQL DATA TYPE COMPATIBILITY")
+    print("CHECK E: BSON -> MYSQL DATA TYPE COMPATIBILITY")
     print("=" * 60)
 
     tables = get_table_configs(approved_schema)
@@ -813,7 +843,7 @@ def validate_field_values(cursor, approved_schema, sample_limit=500):
 
 
 # ============================================================
-# CHECK F: AGGREGATE VALIDATION
+# CHECK H: AGGREGATE VALIDATION
 # ============================================================
 
 def validate_aggregates(cursor, approved_schema):
@@ -832,7 +862,7 @@ def validate_aggregates(cursor, approved_schema):
     """
 
     print("\n" + "=" * 60)
-    print("CHECK F: AGGREGATE VALIDATION")
+    print("CHECK H: AGGREGATE VALIDATION")
     print("=" * 60)
 
     tables = get_table_configs(approved_schema)
@@ -1026,7 +1056,7 @@ def validate_aggregates(cursor, approved_schema):
 def validate_foreign_keys_and_relationships(cursor):
 
     print("\n" + "=" * 60)
-    print("CHECK F: FOREIGN KEYS & REFERENTIAL INTEGRITY")
+    print("CHECK G: FOREIGN KEYS & REFERENTIAL INTEGRITY")
     print("=" * 60)
 
     fk_query = """
@@ -1097,6 +1127,35 @@ def validate_foreign_keys_and_relationships(cursor):
 
 
 # ============================================================
+# FULL-DATA CHECKS D / F / I
+# ============================================================
+
+
+def _full_data_snapshot(cursor, approved_schema):
+    return build_validation_snapshot(
+        cursor, approved_schema, BSON_DIR, fetch_mysql_columns(cursor)
+    )
+
+
+def validate_null_missing_semantics(cursor, approved_schema, snapshot=None):
+    if snapshot is None:
+        snapshot = _full_data_snapshot(cursor, approved_schema)
+    return check_null_missing(snapshot)
+
+
+def validate_child_cardinality(cursor, approved_schema, snapshot=None):
+    if snapshot is None:
+        snapshot = _full_data_snapshot(cursor, approved_schema)
+    return check_child_cardinality(snapshot)
+
+
+def validate_checksums(cursor, approved_schema, snapshot=None):
+    if snapshot is None:
+        snapshot = _full_data_snapshot(cursor, approved_schema)
+    return check_checksums(snapshot)
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -1109,7 +1168,7 @@ def main():
     approved_schema = load_approved_schema()
 
     if approved_schema is None:
-        return
+        return 1
 
     # Phase 1: understand the approved transformation.
     mapping = build_migration_mapping(approved_schema)
@@ -1123,19 +1182,22 @@ def main():
 
             mysql_meta = fetch_mysql_columns(cursor)
 
+            # D/F/I share a full scan of the source projection and target data.
+            # A failed scan is an error, never a successful zero-row comparison.
+            try:
+                snapshot = build_validation_snapshot(
+                    cursor, approved_schema, BSON_DIR, mysql_meta,
+                    progress=lambda message: print(f"[SCAN] {message}", flush=True),
+                )
+            except ValidationError as exc:
+                print(f"[ERROR] Checks D/F/I could not be completed: {exc}")
+                return 1
+
             # Check A
             validate_row_counts(cursor, mapping)
 
             # Check B
-            validate_primary_keys(approved_schema, conn)
-
-            # Check E - Data type compatibility
-            validate_bson_types(
-                cursor,
-                mysql_meta,
-                approved_schema,
-                sample_limit=500
-            )
+            pk_ok = validate_primary_keys(approved_schema, conn)
 
             # Check C
             validate_field_values(
@@ -1144,15 +1206,33 @@ def main():
                 sample_limit=500
             )
 
+            # Check D
+            null_ok = validate_null_missing_semantics(cursor, approved_schema, snapshot)
+
+            # Check E - Data type compatibility
+            validate_bson_types(
+                cursor, mysql_meta, approved_schema, sample_limit=500
+            )
+
             # Check F
-            validate_aggregates(cursor, approved_schema)
+            cardinality_ok = validate_child_cardinality(cursor, approved_schema, snapshot)
 
             # Check G
             validate_foreign_keys_and_relationships(cursor)
+
+            # Check H
+            aggregates_ok = validate_aggregates(cursor, approved_schema)
+
+            # Check I
+            checksums_ok = validate_checksums(cursor, approved_schema, snapshot)
+
+            return 1 if any(result is False for result in (
+                pk_ok, null_ok, cardinality_ok, aggregates_ok, checksums_ok
+            )) else 0
 
     finally:
         conn.close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
