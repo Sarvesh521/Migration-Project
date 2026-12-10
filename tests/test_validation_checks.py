@@ -365,6 +365,94 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(verification_demo.main(), 1)
         connection.close.assert_called_once()
 
+    def test_main_exits_nonzero_for_each_legacy_check_failure(self):
+        snapshot = self.snapshot()
+        checks = (
+            "validate_row_counts",
+            "validate_primary_keys",
+            "validate_field_values",
+            "validate_null_missing_semantics",
+            "validate_bson_types",
+            "validate_child_cardinality",
+            "validate_foreign_keys_and_relationships",
+            "validate_aggregates",
+            "validate_checksums",
+        )
+        for failing_check in checks:
+            with self.subTest(check=failing_check):
+                connection = MagicMock()
+                patches = {
+                    "load_approved_schema": MagicMock(return_value=self.schema),
+                    "get_connection": MagicMock(return_value=connection),
+                    "fetch_mysql_columns": MagicMock(return_value=self.meta),
+                    "build_validation_snapshot": MagicMock(return_value=snapshot),
+                    **{
+                        check: MagicMock(return_value=check != failing_check)
+                        for check in checks
+                    },
+                }
+                with patch.multiple(verification_demo, **patches), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(verification_demo.main(), 1)
+
+    def test_record_count_check_returns_failure_for_mismatch(self):
+        bson_path = self.dump_dir / "orders.bson"
+        bson_path.write_bytes(BSON.encode({"_id": "p1"}))
+        cursor = MagicMock()
+        mapping = {"orders": {"is_child": False, "table_name": "sales"}}
+
+        with patch.object(verification_demo, "BSON_DIR", str(self.dump_dir)), \
+                patch.object(verification_demo, "count_bson_file", return_value=1), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cursor.fetchone.return_value = {"cnt": 1}
+            self.assertTrue(verification_demo.validate_row_counts(cursor, mapping))
+            cursor.fetchone.return_value = {"cnt": 0}
+            self.assertFalse(verification_demo.validate_row_counts(cursor, mapping))
+
+    def test_field_value_check_returns_failure_for_mismatch(self):
+        bson_path = self.dump_dir / "orders.bson"
+        bson_path.write_bytes(BSON.encode({"_id": "p1", "note": "expected"}))
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {
+            "order_id": "p1", "note": "expected",
+        }
+
+        with patch.object(verification_demo, "BSON_DIR", str(self.dump_dir)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verification_demo.validate_field_values(cursor, self.schema))
+            cursor.fetchone.return_value["note"] = "corrupted"
+            self.assertFalse(verification_demo.validate_field_values(cursor, self.schema))
+
+    def test_type_check_returns_failure_for_mismatch(self):
+        bson_path = self.dump_dir / "orders.bson"
+        cursor = MagicMock()
+
+        with patch.object(verification_demo, "BSON_DIR", str(self.dump_dir)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            bson_path.write_bytes(BSON.encode({"_id": "p1", "amount": 1}))
+            self.assertTrue(verification_demo.validate_bson_types(
+                cursor, self.meta, self.schema
+            ))
+            bson_path.write_bytes(BSON.encode({"_id": "p1", "amount": {"bad": "value"}}))
+            self.assertFalse(verification_demo.validate_bson_types(
+                cursor, self.meta, self.schema
+            ))
+
+    def test_foreign_key_check_returns_failure_for_orphans(self):
+        cursor = MagicMock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            cursor.fetchall.return_value = []
+            self.assertTrue(verification_demo.validate_foreign_keys_and_relationships(cursor))
+
+            cursor.fetchall.return_value = [{
+                "TABLE_NAME": "lines",
+                "COLUMN_NAME": "order_ref",
+                "REFERENCED_TABLE_NAME": "sales",
+                "REFERENCED_COLUMN_NAME": "order_id",
+            }]
+            cursor.fetchone.return_value = {"orphan_count": 1}
+            self.assertFalse(verification_demo.validate_foreign_keys_and_relationships(cursor))
+
 
 class CanonicalizationTests(unittest.TestCase):
     def test_equivalent_numeric_representations(self):

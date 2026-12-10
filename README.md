@@ -107,24 +107,44 @@ working directory. MySQL defaults to `127.0.0.1:3307` and the `admissions`
 database; use `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and
 `MYSQL_DB` to match another target.
 
-### Full-data checks D, F, and I
+### Validation Checks and Their Scope
 
-The validator runs these checks across every source document and every active
-target row, including child tables. It reads the database with `SELECT` queries.
+The validator performs nine checks against the approved migration schema to assess record completeness, data consistency, type compatibility, and referential integrity. 
+
 Run it after the migration has finished.
 
-| Check | What is compared |
-| --- | --- |
-| D — Null/missing semantics | Each row's expected null state for every active column, including fields absent from BSON, explicit nulls, and required columns. Empty strings, whitespace, zero, `False`, and JSON `null` remain distinct from SQL `NULL`. |
-| F — Array/child cardinality | Expected child rows from arrays and nested objects versus actual counts per parent, plus array index multiplicities. Empty/missing/null containers, extra children, orphan parent IDs, and duplicate indexes are covered. |
-| I — Checksums | SHA-256 row digests combined into a deterministic table digest with duplicate counts preserved. Both parent and child values are covered. |
+It reads the database with `SELECT` queries.
+
+The following table summarises the nine checks, what they compare, and the
+scope covered by the current implementation:
+
+| Check | What is compared | Scope in current implementation |
+| --- | --- | --- |
+| A — Record counts | Number of BSON documents against rows in the corresponding MySQL parent table. | Full dataset; parent tables only. |
+| B — Primary keys / IDs | Source and target primary-key sets, identifying missing or extra IDs. | Full dataset; parent tables only. |
+| C — Field-level comparison | Individual BSON field values against corresponding MySQL column values, using approved schema mappings. | Sampled: up to 500 documents per collection. |
+| D — Null/missing semantics | Expected null state for each active column, distinguishing missing fields, explicit nulls, and SQL `NULL`. | Full-data validation, including parent and child data. |
+| E — Data-type compatibility | Sampled BSON values against approved MySQL column types and nullability requirements. | Sampled: up to 500 documents per collection. |
+| F — Array/child cardinality | Expected child rows from arrays and nested objects against actual child-row counts per parent and array-index multiplicities. | Full-data validation, including child tables. |
+| G — Foreign keys | MySQL foreign-key relationships, checking for child rows without matching parent records. | All rows covered by actual MySQL foreign-key constraints. |
+| H — Aggregate validation | Non-NULL count, `SUM`, `MIN`, and `MAX` for eligible numeric columns. | Full dataset; eligible numeric columns in parent tables only. |
+| I — Checksums | SHA-256 row digests combined into deterministic table digests, preserving duplicate row counts. | Full-data validation across relevant parent and child data. |
 
 The loader binds both missing fields and explicit BSON nulls as SQL `NULL`;
-D reports their source counts separately and verifies that mapping. For child
-tables, D identifies rows by the parent reference and array index where present.
-Object children use a multiset of null profiles per parent.
+D reports their source counts separately and verifies that mapping. Empty
+strings, whitespace, zero, `False`, and JSON `null` remain distinct from SQL
+`NULL`; required columns are also checked. For child tables, D identifies rows
+by the parent reference and array index where present. Object children use a
+multiset of null profiles per parent.
 
-Checksums normalize equivalent numeric, datetime, and JSON representations.
+F compares expected child rows from arrays and nested objects with actual
+counts per parent, including array-index multiplicities. Empty, missing, or
+null containers, extra children, orphan parent IDs, and duplicate indexes are
+covered.
+
+I combines SHA-256 row digests into deterministic table digests while
+preserving duplicate row counts. Checksums normalize equivalent numeric,
+datetime, and JSON representations.
 JSON object key order and SQL row order do not affect the result; JSON array
 order, text whitespace, numeric value changes, datetime precision loss, and
 duplicate row counts do. Generated child `id` values and excluded tables/columns
@@ -133,15 +153,14 @@ the approved schema mappings.
 
 D/F/I share one source scan and one target scan. Missing inputs, missing target
 tables/columns, unsupported checksum types, and failed scans are reported as
-errors. A D/F/I mismatch or an incomplete scan gives a nonzero process exit code.
-An approved schema with no active child tables explicitly skips F.
+errors. A mismatch or validation error in any check A-I, or an incomplete
+D/F/I scan, gives a nonzero process exit code. An approved schema with no
+active child tables explicitly skips F.
 
 Run the regression tests in the virtual environment:
 
 ```bash
 python3 -m unittest discover -s tests -v
-```
-
 To also test real MySQL conversions and deliberate corruption in
 connection-local temporary tables, using the same `MYSQL_*` settings:
 

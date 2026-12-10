@@ -284,12 +284,14 @@ def validate_bson_types(cursor, mysql_meta, approved_schema, sample_limit=500):
 
     if not os.path.exists(BSON_DIR):
         print(f"[ERROR] BSON directory not found: {BSON_DIR}")
-        return
+        return False
 
     bson_files = sorted(
         f for f in os.listdir(BSON_DIR)
         if f.endswith(".bson")
     )
+
+    has_errors = False
 
     for bson_file in bson_files:
 
@@ -317,9 +319,10 @@ def validate_bson_types(cursor, mysql_meta, approved_schema, sample_limit=500):
 
         if target_table not in mysql_meta:
             print(
-                f"[SKIP] Target table `{target_table}` "
+                f"[ERROR] Target table `{target_table}` "
                 f"not found in MySQL."
             )
+            has_errors = True
             continue
 
         table_cols = mysql_meta[target_table]
@@ -382,6 +385,7 @@ def validate_bson_types(cursor, mysql_meta, approved_schema, sample_limit=500):
                         )
 
         if mismatches:
+            has_errors = True
             print(
                 f"[FAILED] `{collection_name}` -> "
                 f"`{target_table}` "
@@ -393,6 +397,8 @@ def validate_bson_types(cursor, mysql_meta, approved_schema, sample_limit=500):
                 f"`{target_table}` "
                 f"({checked} sampled docs)"
             )
+
+    return not has_errors
 
 
 # ============================================================
@@ -407,7 +413,7 @@ def validate_row_counts(cursor, mapping):
 
     if not os.path.exists(BSON_DIR):
         print(f"[ERROR] BSON directory not found: {BSON_DIR}")
-        return
+        return False
 
     bson_files = sorted(
         f for f in os.listdir(BSON_DIR)
@@ -415,6 +421,7 @@ def validate_row_counts(cursor, mapping):
     )
 
     checked = 0
+    has_errors = False
 
     for bson_file in bson_files:
 
@@ -453,6 +460,7 @@ def validate_row_counts(cursor, mapping):
                 f"[ERROR] Could not count "
                 f"`{target_table}`: {e}"
             )
+            has_errors = True
             continue
 
         checked += 1
@@ -464,6 +472,7 @@ def validate_row_counts(cursor, mapping):
                 f"{source_count} == {target_count}"
             )
         else:
+            has_errors = True
             print(
                 f"[MISMATCH] `{collection_name}.bson` -> "
                 f"`{target_table}`: "
@@ -481,6 +490,8 @@ def validate_row_counts(cursor, mapping):
         "generated from nested/array data rather than from a "
         "separate BSON collection."
     )
+
+    return not has_errors
 
 # ============================================================
 # CHECK B: VALIDATE PKs AND IDs
@@ -670,7 +681,7 @@ def validate_field_values(cursor, approved_schema, sample_limit=500):
 
     if not os.path.exists(BSON_DIR):
         print(f"[ERROR] BSON directory not found: {BSON_DIR}")
-        return
+        return False
 
     bson_files = sorted(
         f for f in os.listdir(BSON_DIR)
@@ -840,6 +851,8 @@ def validate_field_values(cursor, approved_schema, sample_limit=500):
             f"[FIELD-LEVEL VALIDATION FAILED] "
             f"{total_mismatches} total cell mismatch(es)"
         )
+
+    return total_mismatches == 0
 
 
 # ============================================================
@@ -1076,7 +1089,7 @@ def validate_foreign_keys_and_relationships(cursor):
 
     if not foreign_keys:
         print("[INFO] No foreign-key constraints found.")
-        return
+        return True
 
     violations = 0
 
@@ -1124,6 +1137,8 @@ def validate_foreign_keys_and_relationships(cursor):
             f"[FAILED] {violations} FK relationship(s) "
             f"have violations."
         )
+
+    return violations == 0
 
 
 # ============================================================
@@ -1194,13 +1209,13 @@ def main():
                 return 1
 
             # Check A
-            validate_row_counts(cursor, mapping)
+            row_counts_ok = validate_row_counts(cursor, mapping)
 
             # Check B
             pk_ok = validate_primary_keys(approved_schema, conn)
 
             # Check C
-            validate_field_values(
+            field_values_ok = validate_field_values(
                 cursor,
                 approved_schema,
                 sample_limit=500
@@ -1210,7 +1225,7 @@ def main():
             null_ok = validate_null_missing_semantics(cursor, approved_schema, snapshot)
 
             # Check E - Data type compatibility
-            validate_bson_types(
+            types_ok = validate_bson_types(
                 cursor, mysql_meta, approved_schema, sample_limit=500
             )
 
@@ -1218,7 +1233,7 @@ def main():
             cardinality_ok = validate_child_cardinality(cursor, approved_schema, snapshot)
 
             # Check G
-            validate_foreign_keys_and_relationships(cursor)
+            foreign_keys_ok = validate_foreign_keys_and_relationships(cursor)
 
             # Check H
             aggregates_ok = validate_aggregates(cursor, approved_schema)
@@ -1226,9 +1241,18 @@ def main():
             # Check I
             checksums_ok = validate_checksums(cursor, approved_schema, snapshot)
 
-            return 1 if any(result is False for result in (
-                pk_ok, null_ok, cardinality_ok, aggregates_ok, checksums_ok
-            )) else 0
+            checks_passed = (
+                row_counts_ok,
+                pk_ok,
+                field_values_ok,
+                null_ok,
+                types_ok,
+                cardinality_ok,
+                foreign_keys_ok,
+                aggregates_ok,
+                checksums_ok,
+            )
+            return 0 if all(checks_passed) else 1
 
     finally:
         conn.close()
