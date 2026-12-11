@@ -213,3 +213,10 @@ class ProcessInitiator:
 
         for p in processes:
             p.join()
+
+        failed = [p.exitcode for p in processes if p.exitcode != 0]
+        if failed:
+            raise RuntimeError(
+                f"ETL worker failure for {collection_name!r}: exit codes {failed}. "
+                "The collection was not fully migrated; rerun after fixing the reported error."
+            )
